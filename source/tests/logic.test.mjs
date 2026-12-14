@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { BANK, BANK_STATS, SURPRISE_CARDS } from '../src/content.js';
 import {
   buildMatch, initialState, scoreChoiceRound, scoreVoteRound,
-  phaseAfterTimeout, thinkingStyle, itemById,
+  phaseAfterTimeout, thinkingStyle, itemById, applyRoundPoints,
+  eligibleVoterCount, isPhaseComplete,
 } from '../src/game-logic.js';
 
 test('bank size and structure', () => {
@@ -99,4 +100,53 @@ test('simplicity limits: prompt <=12 words, choices 4 (true/false 2), each <=4 w
     assert.ok(!/[.؟!].*[.؟!]/.test(i.insight.replace(/[!]$/, '')), `${i.id} insight one sentence`);
   }
   console.log(`maxPromptWords=${maxPrompt} maxChoiceWords=${maxChoice} overLimit=0`);
+});
+
+test('defense vote scoring: text defense wins 20, tie both win, vote target never dropped', () => {
+  // دفاع نصي ودفاع صوتي: التصويت على اللاعب، فالنوع ما يفرقش في النقط
+  const defenses = [
+    { playerId: 'textPlayer', kind: 'text', text: 'دفاعي مكتوب' },
+    { playerId: 'voicePlayer', kind: 'audio', url: 'https://example.invalid/clip.webm' },
+  ];
+  const participants = defenses.map(d => d.playerId);
+  const { points, tally } = scoreVoteRound(
+    [{ targetId: 'textPlayer' }, { targetId: 'textPlayer' }, { targetId: 'voicePlayer' }],
+    participants);
+  assert.equal(tally.textPlayer, 2);
+  assert.equal(points.textPlayer, 20);
+  assert.equal(points.voicePlayer, 12);
+
+  const tie = scoreVoteRound(
+    [{ targetId: 'textPlayer' }, { targetId: 'voicePlayer' }], participants);
+  assert.equal(tie.points.textPlayer, 20);
+  assert.equal(tie.points.voicePlayer, 20);
+
+  // لو قائمة المشاركين وصلت ناقصة للمشرف، صاحب الصوت لسه بياخد نقطته
+  const dropped = scoreVoteRound([{ targetId: 'textPlayer' }], []);
+  assert.equal(dropped.points.textPlayer, 20);
+});
+
+test('round points apply once only (refresh / re-reveal does not double-score)', () => {
+  const s = { ...initialState(), matchNo: 3, roundIndex: 6, scores: { textPlayer: 40 } };
+  const once = applyRoundPoints(s, { textPlayer: 20, voicePlayer: 12 });
+  assert.equal(once.applied, true);
+  assert.equal(once.scores.textPlayer, 60);
+  const twice = applyRoundPoints(
+    { ...s, scores: once.scores, scoredRounds: once.scoredRounds },
+    { textPlayer: 20, voicePlayer: 12 });
+  assert.equal(twice.applied, false);
+  assert.equal(twice.scores.textPlayer, 60);
+  assert.equal(twice.scores.voicePlayer, 12);
+});
+
+test('vote phase completes as soon as every eligible voter voted', () => {
+  const { rounds } = buildMatch();
+  const base = { ...initialState(), phase: 'vote', roundIndex: 6, rounds,
+    defenses: [{ playerId: 'a', kind: 'text' }, { playerId: 'b', kind: 'audio' }] };
+  assert.equal(eligibleVoterCount(3, 2), 3);
+  assert.equal(eligibleVoterCount(3, 1), 2);
+  assert.equal(isPhaseComplete({ ...base, votedIds: ['a', 'b'] }, 3), false);
+  assert.equal(isPhaseComplete({ ...base, votedIds: ['a', 'b', 'c'] }, 3), true);
+  const solo = { ...base, defenses: [{ playerId: 'a', kind: 'text' }] };
+  assert.equal(isPhaseComplete({ ...solo, votedIds: ['b', 'c'] }, 3), true);
 });

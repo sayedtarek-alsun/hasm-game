@@ -3,7 +3,7 @@ import './style.css';
 import { BANK_STATS } from './content.js';
 import {
   buildMatch, initialState, scoreChoiceRound, scoreVoteRound, phaseAfterTimeout,
-  applyPoints, leaderboard, thinkingStyle, itemById, ROUND_NAMES,
+  applyRoundPoints, isPhaseComplete, leaderboard, thinkingStyle, itemById, ROUND_NAMES,
 } from './game-logic.js';
 
 const cfg = window.GAME_CONFIG || {};
@@ -45,6 +45,8 @@ async function fetchRoom() {
   if (!session) return;
   const { data } = await sb.from('rooms').select('id,code,host_player_id,state,updated_at').eq('code', session.code).single();
   if (!data) return;
+  // طلب قديم وصل متأخر ما يرجعش بالحالة لورا ويمسح دفاعات أو نقط اتحسبت
+  if (room && (data.state?.rev || 0) < (room.state?.rev || 0)) return;
   room = data;
   const { data: ps } = await sb.from('players').select('id,name,avatar,is_host,joined_at').eq('room_id', room.id).order('joined_at');
   players = ps || [];
@@ -71,9 +73,24 @@ function floatEmoji(e) {
 }
 
 async function hostSetState(newState) {
-  const { error } = await sb.rpc('host_update_state', { p_code: session.code, p_host_token: session.hostToken, p_state: newState });
-  if (error) console.error(error);
-  room.state = newState; render();
+  const withRev = { ...newState, rev: Math.max(state().rev || 0, newState.rev || 0) + 1 };
+  const { error } = await sb.rpc('host_update_state', { p_code: session.code, p_host_token: session.hostToken, p_state: withRev });
+  if (error) {
+    // ما نعرضش حالة ما اتحفظتش في السيرفر، عشان النقط ما تظهرش وبعدين ترجع
+    console.error(error);
+    await fetchRoom();
+    return false;
+  }
+  room.state = withRev; render();
+  return true;
+}
+
+// أحدث حالة من السيرفر قبل أي انتقال، عشان دفاع أو صوت وصل في آخر لحظة
+// ما يتمسحش لما المشرف يكتب الحالة اللي عنده فوق حالة السيرفر.
+async function freshState() {
+  const { data } = await sb.from('rooms').select('id,code,host_player_id,state,updated_at').eq('code', session.code).single();
+  if (data && (data.state?.rev || 0) >= (room?.state?.rev || 0)) room = data;
+  return state();
 }
 
 // ---------- سير المباراة (المشرف هو اللي بيحرك المراحل، والحالة في السيرفر) ----------
@@ -120,7 +137,7 @@ async function revealRound(s) {
       : (s.reveal?.entries || []).map(e => e.playerId);
     const res = scoreVoteRound(votes || [], participants);
     points = res.points; reveal = { ...reveal, tally: res.tally, points };
-    historyAdd = participants.map(id => ({ playerId: id, round: s.roundIndex, type: round.type, challengeWin: points[id] >= 20 }));
+    historyAdd = Object.keys(points).map(id => ({ playerId: id, round: s.roundIndex, type: round.type, challengeWin: points[id] >= 20 }));
   } else {
     const { data: answers } = await sb.rpc('reveal_answers', {
       p_code: session.code, p_host_token: session.hostToken, p_match_no: s.matchNo, p_round_index: s.roundIndex });
@@ -145,9 +162,11 @@ async function revealRound(s) {
       correct: item.correct !== undefined && a.choice === item.correct,
     }));
   }
+  const applied = applyRoundPoints(s, points);
   await hostSetState({
-    ...s, phase: 'reveal', reveal, scores: applyPoints(s.scores, points),
-    history: [...s.history, ...historyAdd], deadline: Date.now() + 14000, notice: null,
+    ...s, phase: 'reveal', reveal, scores: applied.scores, scoredRounds: applied.scoredRounds,
+    history: applied.applied ? [...s.history, ...historyAdd] : s.history,
+    deadline: Date.now() + 14000, notice: null,
   });
 }
 
@@ -175,10 +194,14 @@ async function tick() {
   const s = state();
   if (t && s.deadline) t.textContent = Math.max(0, Math.ceil((s.deadline - Date.now()) / 1000));
   if (!isHost() || !room || handlingTimeout) return;
-  if (!s.deadline || Date.now() < s.deadline) return;
   if (['lobby', 'finished'].includes(s.phase)) return;
+  const timedOut = s.deadline && Date.now() >= s.deadline;
+  if (!timedOut && !isPhaseComplete(s, players.length)) return;
   handlingTimeout = true;
   try {
+    const s = await freshState();
+    if (['lobby', 'finished'].includes(s.phase)) return;
+    if (!(s.deadline && Date.now() >= s.deadline) && !isPhaseComplete(s, players.length)) return;
     const round = s.rounds[s.roundIndex];
     const count = s.phase === 'defense' ? (s.defenses || []).length
       : s.phase === 'vote' ? (s.votedIds || []).length

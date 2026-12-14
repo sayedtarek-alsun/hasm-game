@@ -61,9 +61,9 @@ export function buildMatch({ usedIds = [], rand = Math.random } = {}) {
 export function initialState() {
   return {
     phase: 'lobby', roundIndex: -1, rounds: [], usedIds: [],
-    scores: {}, answeredIds: [], defenses: [], votes: [],
+    scores: {}, answeredIds: [], defenses: [], votes: [], votedIds: [],
     history: [], reveal: null, notice: null, deadline: null,
-    matchNo: 0, finishedAt: null,
+    matchNo: 0, finishedAt: null, rev: 0, scoredRounds: [],
   };
 }
 
@@ -90,17 +90,62 @@ export function scoreChoiceRound(round, item, answers) {
   return points;
 }
 
-// تصويت النقاش/الدفاع: الفائز بالأصوات ياخد ٢٠ (تحدي)، والباقي حسب أصواتهم
+// تصويت النقاش/الدفاع: الفائز بالأصوات ياخد ٢٠ (تحدي)، والباقي حسب أصواتهم.
+// التعادل: كل المتعادلين في المركز الأول ياخدوا ٢٠.
+// مهم: أي لاعب وصله صوت بيتحسب حتى لو قائمة المشاركين وصلت ناقصة
+// (مثلًا دفاع اتبعت في آخر لحظة ولسه ما ظهرش في نسخة المشرف من الحالة)،
+// عشان صوت التصويت ما يضيعش والنقط ما تفضلش ثابتة. الدفاع النصي والصوتي
+// بيعدوا هنا بنفس الطريقة بالظبط، لأن التصويت على اللاعب مش على نوع الدفاع.
 export function scoreVoteRound(votes, participantIds) {
   const tally = {};
   for (const v of votes) tally[v.targetId] = (tally[v.targetId] || 0) + 1;
   const max = Math.max(0, ...Object.values(tally));
+  const ids = [...new Set([...participantIds, ...Object.keys(tally)])];
   const points = {};
-  for (const id of participantIds) {
+  for (const id of ids) {
     const c = tally[id] || 0;
     points[id] = c === 0 ? 5 : (c === max ? 20 : 10 + c * 2);
   }
   return { points, tally };
+}
+
+// تطبيق نقط جولة مرة واحدة بس: لو الجولة اتحسبت قبل كده (ريفريش، كشف
+// متكرر، أو تبويبين للمشرف) النقط ما تتضافش تاني.
+export function applyRoundPoints(state, points) {
+  const key = `${state.matchNo}:${state.roundIndex}`;
+  const scoredRounds = state.scoredRounds || [];
+  if (scoredRounds.includes(key)) {
+    return { scores: state.scores || {}, scoredRounds, applied: false };
+  }
+  return {
+    scores: applyPoints(state.scores || {}, points),
+    scoredRounds: [...scoredRounds, key],
+    applied: true,
+  };
+}
+
+// عدد اللي يقدروا يصوتوا فعلًا: محدش بيصوت لنفسه، فلو مشارك واحد بس
+// هو الوحيد اللي مش هيصوت، ولو اتنين أو أكتر الكل يقدر يصوت لغيره.
+export function eligibleVoterCount(playersCount, participantCount) {
+  if (playersCount <= 0 || participantCount <= 0) return 0;
+  return participantCount === 1 ? playersCount - 1 : playersCount;
+}
+
+// هل المرحلة اكتملت وينفع ننتقل فورًا من غير ما نستنى المؤقت؟
+// ده اللي بيخلي النقط تتغير على طول بعد ما الكل يصوت، بدل انتظار ٤٥ ثانية.
+export function isPhaseComplete(state, playersCount) {
+  if (!playersCount) return false;
+  if (state.phase === 'question') return (state.answeredIds || []).length >= playersCount;
+  if (state.phase === 'defense') return (state.defenses || []).length >= playersCount;
+  if (state.phase === 'vote') {
+    const round = state.rounds[state.roundIndex];
+    const participants = round?.type === 'defense'
+      ? (state.defenses || []).length
+      : (state.reveal?.entries || []).length;
+    const eligible = eligibleVoterCount(playersCount, participants);
+    return eligible > 0 && (state.votedIds || []).length >= eligible;
+  }
+  return false;
 }
 
 // قرار الانتقال بعد انتهاء وقت الجولة — قلب قاعدة «محدش جاوب؟ كمّل، ما تعيدش»
